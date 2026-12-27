@@ -1,0 +1,92 @@
+VNC: a refresh-interval option, for a steady frame rate.  Cocoa: leave the
+cursor alone when the guest has no pointer device.
+
+diff --git a/include/ui/input.h b/include/ui/input.h
+index a1560ca..6e5e197 100644
+--- a/include/ui/input.h
++++ b/include/ui/input.h
+@@ -74,6 +74,7 @@ void qemu_input_update_buttons(QemuConsole *src, uint32_t *button_map,
+                                uint32_t button_old, uint32_t button_new);
+ 
+ bool qemu_input_is_absolute(const QemuConsole *con);
++bool qemu_input_has_pointer(const QemuConsole *con);
+ int qemu_input_scale_axis(int value,
+                           int min_in, int max_in,
+                           int min_out, int max_out);
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index 4587547..a66026f 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -1036,7 +1036,8 @@ - (void) otherMouseDragged:(NSEvent *)event
+ 
+ - (void) mouseUp:(NSEvent *)event
+ {
+-    if (!isMouseGrabbed) {
++    /* Without a pointer device in the guest, never capture the cursor. */
++    if (!isMouseGrabbed && qemu_input_has_pointer(dcl.con)) {
+         [self grabMouse];
+     }
+ 
+diff --git a/ui/input.c b/ui/input.c
+index f40a988..3321e38 100644
+--- a/ui/input.c
++++ b/ui/input.c
+@@ -476,6 +476,12 @@ bool qemu_input_is_absolute(const QemuConsole *con)
+     return (s != NULL) && (s->handler->mask & INPUT_EVENT_MASK_ABS);
+ }
+ 
++bool qemu_input_has_pointer(const QemuConsole *con)
++{
++    return qemu_input_find_handler(INPUT_EVENT_MASK_REL | INPUT_EVENT_MASK_ABS,
++                                   con) != NULL;
++}
++
+ uint32_t qemu_input_get_leds_mask(const QemuConsole *con)
+ {
+     QemuInputHandlerState *s;
+diff --git a/ui/vnc.c b/ui/vnc.c
+index 10acb3e..4857b53 100644
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -3292,7 +3292,10 @@ static void vnc_refresh(DisplayChangeListener *dcl)
+         /* vs might be free()ed here */
+     }
+ 
+-    if (has_dirty && rects) {
++    if (vd->steady_interval) {
++        /* Slowing down when nothing changed would skip frames of a video. */
++        qemu_console_listener_set_refresh(&vd->dcl, vd->steady_interval);
++    } else if (has_dirty && rects) {
+         vd->dcl.update_interval /= 2;
+         if (vd->dcl.update_interval < VNC_REFRESH_INTERVAL_BASE) {
+             vd->dcl.update_interval = VNC_REFRESH_INTERVAL_BASE;
+@@ -3682,6 +3685,9 @@ static QemuOptsList qemu_vnc_opts = {
+         },{
+             .name = "lossy",
+             .type = QEMU_OPT_BOOL,
++        },{
++            .name = "refresh-interval",
++            .type = QEMU_OPT_NUMBER,
+         },{
+             .name = "non-adaptive",
+             .type = QEMU_OPT_BOOL,
+@@ -4214,6 +4220,7 @@ static bool vnc_display_open(VncDisplay *vd, Error **errp)
+     vd->lossy = qemu_opt_get_bool(opts, "lossy", false);
+ #endif
+     vd->non_adaptive = qemu_opt_get_bool(opts, "non-adaptive", false);
++    vd->steady_interval = qemu_opt_get_number(opts, "refresh-interval", 0);
+     /* adaptive updates are only used with tight encoding and
+      * if lossy updates are enabled so we can disable all the
+      * calculations otherwise */
+diff --git a/ui/vnc.h b/ui/vnc.h
+index 8eae550..7154ba7 100644
+--- a/ui/vnc.h
++++ b/ui/vnc.h
+@@ -170,6 +170,7 @@ struct VncDisplay
+     int ws_subauth; /* Used by websockets */
+     bool lossy;
+     bool non_adaptive;
++    unsigned int steady_interval; /* ms between refreshes; 0: varies */
+     bool power_control;
+     bool clipboard_availability;
+     QCryptoTLSCreds *tlscreds;

@@ -1,0 +1,117 @@
+i.MX I2C: interrupt after an address that nobody answers.  UART: loopback
+mode.  i.MX31 clock module: a writable USB PLL register.
+
+diff --git a/hw/char/imx_serial.c b/hw/char/imx_serial.c
+index 8780678..cf7b12d 100644
+--- a/hw/char/imx_serial.c
++++ b/hw/char/imx_serial.c
+@@ -63,6 +63,8 @@ static const VMStateDescription vmstate_imx_serial = {
+     },
+ };
+ 
++static void imx_put_data(void *opaque, uint32_t value);
++
+ static void imx_update(IMXSerialState *s)
+ {
+     uint32_t usr1;
+@@ -287,9 +289,17 @@ static void imx_serial_write(void *opaque, hwaddr offset,
+     case 0x10: /* UTXD */
+         ch = value;
+         if (s->ucr2 & UCR2_TXEN) {
+-            /* XXX this blocks entire thread. Rewrite to use
+-             * qemu_chr_fe_write and background I/O callbacks */
+-            qemu_chr_fe_write_all(&s->chr, &ch, 1);
++            if (s->uts1 & UTS1_LOOP) {
++                if (s->ucr2 & UCR2_RXEN) {
++                    imx_put_data(s, ch);
++                }
++            } else {
++                /*
++                 * XXX this blocks entire thread. Rewrite to use
++                 * qemu_chr_fe_write and background I/O callbacks
++                 */
++                qemu_chr_fe_write_all(&s->chr, &ch, 1);
++            }
+             s->usr1 &= ~USR1_TRDY;
+             s->usr2 &= ~USR2_TXDC;
+             imx_update(s);
+@@ -373,9 +383,13 @@ static void imx_serial_write(void *opaque, hwaddr offset,
+         break;
+ 
+     case 0x2d: /* UTS1 */
+-        qemu_log_mask(LOG_UNIMP, "[%s]%s: Unimplemented reg 0x%"
+-                      HWADDR_PRIx "\n", TYPE_IMX_SERIAL, __func__, offset);
+-        /* TODO */
++        if (value & ~(uint64_t)(UTS1_LOOP | UTS1_TXEMPTY | UTS1_RXEMPTY |
++                                UTS1_TXFULL | UTS1_RXFULL)) {
++            qemu_log_mask(LOG_UNIMP, "[%s]%s: Unimplemented UTS1 bits 0x%"
++                          PRIx64 "\n", TYPE_IMX_SERIAL, __func__, value);
++        }
++        s->uts1 = (s->uts1 & ~UTS1_LOOP) | (value & UTS1_LOOP);
++        qemu_chr_fe_accept_input(&s->chr);
+         break;
+ 
+     default:
+@@ -388,6 +402,9 @@ static int imx_can_receive(void *opaque)
+ {
+     IMXSerialState *s = opaque;
+ 
++    if (s->uts1 & UTS1_LOOP) {
++        return 0;                       /* the RX pin is disconnected */
++    }
+     return s->ucr2 & UCR2_RXEN ? fifo32_num_free(&s->rx_fifo) : 0;
+ }
+ 
+diff --git a/hw/i2c/imx_i2c.c b/hw/i2c/imx_i2c.c
+index 9b2d100..0bdfd73 100644
+--- a/hw/i2c/imx_i2c.c
++++ b/hw/i2c/imx_i2c.c
+@@ -231,8 +231,13 @@ static void imx_i2c_write(void *opaque, hwaddr offset,
+             if (s->address == ADDR_RESET) {
+                 if (i2c_start_transfer(s->bus, extract32(s->i2dr_write, 1, 7),
+                                        extract32(s->i2dr_write, 0, 1))) {
+-                    /* if non zero is returned, the address is not valid */
++                    /*
++                     * if non zero is returned, the address is not valid.
++                     * The byte was still clocked out: hardware sets IIF
++                     * with RXAK, and drivers wait for IIF.
++                     */
+                     s->i2sr |= I2SR_RXAK;
++                    imx_i2c_raise_interrupt(s);
+                 } else {
+                     s->address = s->i2dr_write;
+                     s->i2sr &= ~I2SR_RXAK;
+@@ -244,6 +249,7 @@ static void imx_i2c_write(void *opaque, hwaddr offset,
+                     s->i2sr |= I2SR_RXAK;
+                     s->address = ADDR_RESET;
+                     i2c_end_transfer(s->bus);
++                    imx_i2c_raise_interrupt(s);
+                 } else {
+                     s->i2sr &= ~I2SR_RXAK;
+                     imx_i2c_raise_interrupt(s);
+diff --git a/hw/misc/imx31_ccm.c b/hw/misc/imx31_ccm.c
+index 3cb9f44..0b3334a 100644
+--- a/hw/misc/imx31_ccm.c
++++ b/hw/misc/imx31_ccm.c
+@@ -256,6 +256,9 @@ static void imx31_ccm_write(void *opaque, hwaddr offset, uint64_t value,
+     case IMX31_CCM_MPCTL_REG:
+         s->reg[IMX31_CCM_MPCTL_REG] = value & 0xbfff3fff;
+         break;
++    case IMX31_CCM_UPCTL_REG:
++        s->reg[IMX31_CCM_UPCTL_REG] = value & 0xbfff3fff;
++        break;
+     case IMX31_CCM_SPCTL_REG:
+         s->reg[IMX31_CCM_SPCTL_REG] = value & 0xbfff3fff;
+         break;
+diff --git a/include/hw/char/imx_serial.h b/include/hw/char/imx_serial.h
+index 855792b..6422b1f 100644
+--- a/include/hw/char/imx_serial.h
++++ b/include/hw/char/imx_serial.h
+@@ -79,6 +79,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMXSerialState, IMX_SERIAL)
+ #define UCR4_TCEN       BIT(3)    /* TX complete interrupt enable */
+ #define UCR4_WKEN       BIT(7)    /* WAKE interrupt enable */
+ 
++#define UTS1_LOOP       (1<<12)   /* Loop transmitter back to receiver */
+ #define UTS1_TXEMPTY    (1<<6)
+ #define UTS1_RXEMPTY    (1<<5)
+ #define UTS1_TXFULL     (1<<4)

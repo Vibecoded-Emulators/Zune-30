@@ -1,0 +1,20 @@
+# Microsoft's firmware, and the Zune's disk with your own media: never share
+/firmware/
+/disk/
+/media/
+*.raw
+*.qcow2
+nk.bin
+EBoot.bin
+recovery.bin
+
+# FFmpeg, downloaded and built by app/build-ffmpeg.sh
+/src/
+/dist/
+
+__pycache__/
+*.pyc
+.DS_Store
+.claude/
+*.log
+*.sock

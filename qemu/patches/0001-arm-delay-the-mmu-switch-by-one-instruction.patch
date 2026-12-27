@@ -1,0 +1,64 @@
+On cores before ARMv7, the instruction after a write to SCTLR still runs
+under the old memory mapping.  Windows CE relies on it when it turns on the MMU.
+
+diff --git a/target/arm/tcg/translate.c b/target/arm/tcg/translate.c
+index 62746a6..918b1ad 100644
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -1991,7 +1991,12 @@ static void do_coproc_insn(DisasContext *s, int cpnum, int is64,
+         need_exit_tb = true;
+     }
+     if (need_exit_tb) {
+-        gen_lookup_tb(s);
++        if (!isread && cpnum == 15 && crn == 1 && crm == 0 && opc1 == 0 &&
++            opc2 == 0 && !arm_dc_feature(s, ARM_FEATURE_V7) && !s->thumb) {
++            s->exit_after_next = true;
++        } else {
++            gen_lookup_tb(s);
++        }
+     }
+ }
+ 
+@@ -6671,9 +6676,21 @@ static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+     insn = arm_ldl_code(env, &dc->base, pc, dc->sctlr_b);
+     dc->insn = insn;
+     dc->base.pc_next = pc + 4;
+-    disas_arm_insn(dc, insn);
+-
+-    arm_post_translate_insn(dc);
++    {
++        bool exit_now = dc->exit_after_next;
++
++        dc->exit_after_next = false;
++        disas_arm_insn(dc, insn);
++        arm_post_translate_insn(dc);
++        if (exit_now && dc->base.is_jmp == DISAS_NEXT) {
++            gen_lookup_tb(dc);
++        }
++    }
++    if (dc->exit_after_next && dc->base.num_insns >= dc->base.max_insns) {
++        /* No room for the next instruction in this TB: exit as usual. */
++        dc->exit_after_next = false;
++        gen_lookup_tb(dc);
++    }
+ 
+     /* ARM is a fixed-length ISA.  We performed the cross-page check
+        in init_disas_context by adjusting max_insns.  */
+diff --git a/target/arm/tcg/translate.h b/target/arm/tcg/translate.h
+index 57e45ea..e010e3b 100644
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -40,6 +40,13 @@ typedef struct DisasContext {
+     DisasContextBase base;
+     const ARMISARegisters *isar;
+     DisasDelayException *delay_excp_list;
++    /*
++     * Pre-v7 cores: a write to SCTLR exits the TB only after the next
++     * instruction, which on real hardware is already in the pipeline and
++     * runs under the old translation regime (guests such as Windows CE
++     * enable the MMU with "mcr SCTLR; mov pc, rN").
++     */
++    bool exit_after_next;
+ 
+     /* The address of the current instruction being translated. */
+     vaddr pc_curr;
